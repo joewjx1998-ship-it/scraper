@@ -233,7 +233,11 @@ class ApifyService {
     }
   }
 
-  async scrapeProfileReels(usernames, recencyWeek = 52) {
+  async scrapeProfileReels(
+    usernames,
+    recencyWeek = 52,
+    loadTranscript = false,
+  ) {
     if (!this.isConfigured()) {
       throw new Error(
         "Apify is not configured. Please set APIFY_TOKEN in environment variables.",
@@ -249,7 +253,7 @@ class ApifyService {
         return await this.client.actor(config.apify.profilePostActorId).call(
           {
             username: [...usernames],
-            includeTranscript: true,
+            includeTranscript: loadTranscript,
             onlyPostsNewerThan: `${recencyWeek} weeks`,
           },
           {

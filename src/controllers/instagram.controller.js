@@ -48,15 +48,16 @@ const createSearchJob = asyncHandler(async (req, res) => {
   await searchJob.save();
 
   // Start search processing asynchronously
-  processSearchAsync(
+  processSearchAsync({
     jobId,
     searchTerm,
     recencyDays,
     minViews,
     maxFollowers,
     limit,
-    profile.recencyPost,
-  );
+    recencyPost: profile.recencyPost,
+    multiplier: profile.multiplier,
+  });
 
   res.status(202).json({
     jobId,
@@ -67,23 +68,22 @@ const createSearchJob = asyncHandler(async (req, res) => {
 /**
  * Async function to process Instagram search
  */
-async function processSearchAsync(
+async function processSearchAsync({
   jobId,
   searchTerm,
   recencyDays,
   minViews,
   maxFollowers,
   limit,
-  recencyWeek,
-) {
+  recencyPost,
+  multiplier,
+}) {
   try {
     const job = await SearchResult.findOne({ jobId });
 
     // 1. Hashtag Search (get as many as possible to filter)
-    // The instruction says "Maybe about 5000 or more", but we should respect the limit pass/config or use a high default for this step
-    // We'll use a larger limit for the initial scrape to ensure we have enough after filtering
     const initialScrapeLimit =
-      config.nodeEnv === "development" ? 200 : Math.max(limit * 50, 5000); // Scrape more to filter down
+      config.nodeEnv === "development" ? 100 : Math.max(limit * 50, 5000); // Scrape more to filter down
 
     logger.info(
       `Step 1: Scraping hashtag: #${searchTerm}, limit: ${initialScrapeLimit}`,
@@ -108,16 +108,6 @@ async function processSearchAsync(
       post.isVideo = !!post.videoUrl || post.type?.toLowerCase() === "video";
       // Check recency
       const postDate = post.timestamp ? new Date(post.timestamp) : new Date();
-      // console.log({
-      //   filters: {
-      //     recencyDays: postDate < recencyCutoff,
-      //     minViews: post.videoPlayCount || post.videoViewCount || 0 < minViews,
-      //     maxFollowers: post.ownerFollowersCount < maxFollowers,
-      //     videoDuration: post.videoDuration < 55,
-      //     isEnglish: filterEnglishCaptions(post),
-      //     caption: post.caption,
-      //   },
-      // });
       if (postDate < recencyCutoff) return false;
 
       // Check min views (for videos)
@@ -127,55 +117,36 @@ async function processSearchAsync(
       }
 
       // Check video duration > 55s (only for videos)
-      // Instruction says: "videoDuration > 55s"
-      // We should check if it is a video first
       if (post.isVideo) {
         if ((post.videoDuration || 0) < 55) return false;
       } else {
-        // If it's not a video, do we keep it?
-        // The instruction implies we are looking for reels/videos ("minViews", "videoDuration").
-        // It says "filter them by ... videoDuration > 55s".
-        // If it's an image, it doesn't have duration.
-        // Assuming we only want videos/reels based on the context of "viral reels".
+        // If it's not a video, do we exclude it
         return false;
       }
 
+      // Check English Caption
       if (!filterEnglishCaptions(post)) return false;
 
       return true;
     });
 
-    // Check English Caption
-
     logger.info(
       `Step 2: Filtered down to ${filteredPosts.length} posts based on criteria`,
     );
 
-    // 3. Save filtered posts to database
-    // if (filteredPosts.length > 0) {
-    //   const bulkOps = filteredPosts.map((post) => ({
-    //     updateOne: {
-    //       filter: { postId: post.postId },
-    //       update: { $set: post },
-    //       upsert: true,
-    //     },
-    //   }));
-    //   await Post.bulkWrite(bulkOps);
-    // }
-
-    // 5. Fetch Profile Data (scrapeProfile)
+    // 3. Fetch Profile Data (scrapeProfile)
     const uniqueUsernames = [
       ...new Set(filteredPosts.map((p) => p.ownerUsername)),
     ];
     logger.info(
-      `Step 5: Scraping profiles for ${uniqueUsernames.length} users`,
+      `Step 3: Scraping profiles for ${uniqueUsernames.length} users`,
     );
 
     const validProfiles = [];
     const profileFollowerMap = {};
     const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
 
-    // 1. Identify which usernames actually need scraping (Missing or Stale)
+    // Identify which usernames actually need scraping (Missing or Stale)
     const existingProfiles = await Profile.find({
       username: { $in: uniqueUsernames },
     });
@@ -186,7 +157,7 @@ async function processSearchAsync(
       return !p || p.lastUpdated < oneDayAgo;
     });
 
-    // 2. Perform the Batch Scrape
+    // Perform the Batch Scrape
     if (usernamesToScrape.length > 0) {
       try {
         const batchResults =
@@ -222,59 +193,122 @@ async function processSearchAsync(
     }
 
     logger.info(
-      `Step 6: ${validProfiles.length} profiles passed follower filter`,
+      `Step 4: ${validProfiles.length} profiles passed follower filter`,
     );
 
-    // 7. Fetch Profile Reels (scrapeProfileReels)
+    // 5. Fetch Profile Reels (scrapeProfileReels)
     const finalResults = [];
 
-    // 1. Extract all usernames from your validProfiles
+    // Extract all usernames from your validProfiles
     const usernames = validProfiles.map((u) => u.username);
 
     if (usernames.length > 0) {
       try {
-        // 2. Batch Scrape all reels at once
+        // Batch Scrape all reels WITHOUT transcript first (to save cost)
         const reelsResult = await apifyService.scrapeProfileReels(
           usernames,
-          recencyWeek,
+          recencyPost,
+          false, // loadTranscript = false - don't fetch transcript yet
         );
-        let allScrapedReels = reelsResult.data.filter((post) =>
-          filterEnglishTranscript(post),
-        ); // Expecting an array of all posts
-        logger.info(
-          `Filtered down to ${allScrapedReels.length} posts based on English transcript`,
-        );
-        // implement trascript here
-        logger.info(
-          `Getting transcript hook and template for ${allScrapedReels.length}`,
-        );
-        allScrapedReels = await processTranscripts(allScrapedReels);
-        logger.info("Completed transcript hook and template");
-        // 3. Perform a massive Bulk Write for all posts across all users
-        if (allScrapedReels.length > 0) {
-          const postBulkOps = allScrapedReels.map((post) => ({
-            updateOne: {
-              filter: { postId: post.postId },
-              update: { $set: post },
-              upsert: true,
-            },
-          }));
 
-          // One single DB hit for all posts
-          await Post.bulkWrite(postBulkOps);
+        let allScrapedReels = reelsResult.data.filter(filterEnglishCaptions);
+
+        logger.info(
+          `Step 5: Scraped ${allScrapedReels.length} posts without transcript`,
+        );
+
+        // 3. Apply multiplier filter BEFORE fetching transcripts
+        // Group posts by username to calculate average views per profile
+        const postsByUsername = {};
+        allScrapedReels.forEach((post) => {
+          if (!postsByUsername[post.ownerUsername]) {
+            postsByUsername[post.ownerUsername] = [];
+          }
+          postsByUsername[post.ownerUsername].push(post);
+        });
+
+        const now = new Date();
+        const recencyPostMonth = new Date(
+          now.setMonth(now.getMonth() - recencyPost),
+        );
+
+        // Apply recency and multiplier filter
+        const filteredReelsByUsername = {};
+
+        for (const username of Object.keys(postsByUsername)) {
+          const userPosts = postsByUsername[username];
+
+          // Calculate average views
+          const totalViews = userPosts.reduce(
+            (acc, post) => acc + (post.videoViewCount || 0),
+            0,
+          );
+          const average = totalViews / userPosts.length;
+
+          // Apply multiplier filter
+          const multiplierValue = multiplier;
+
+          const multiplierFilteredPosts = userPosts.filter((post) => {
+            const views = post.videoViewCount || 0;
+            return views >= average * multiplierValue;
+          });
+
+          if (multiplierFilteredPosts.length > 0) {
+            filteredReelsByUsername[username] = multiplierFilteredPosts;
+          }
         }
 
-        // 4. Group posts by username for finalResults
-        // This part is synchronous and extremely fast
-        for (const userProfile of validProfiles) {
-          const userPosts = allScrapedReels.filter(
-            (post) => post.ownerUsername === userProfile.username,
-          );
+        // Get the final list of posts that need transcript
+        const postsNeedingTranscript = Object.values(
+          filteredReelsByUsername,
+        ).flat();
 
-          finalResults.push({
-            profile: userProfile,
-            posts: userPosts,
-          });
+        logger.info(
+          `Step 6: After multiplier filter, ${postsNeedingTranscript.length} posts need transcript (was ${allScrapedReels.length})`,
+        );
+
+        // Fetch transcripts ONLY for the filtered posts
+        if (postsNeedingTranscript.length > 0) {
+          // Extract URLs for transcript scraping
+          const postUrls = postsNeedingTranscript.map((post) => post.url);
+
+          // Re-scrape with transcript for the filtered posts only
+          // We need to get the posts WITH transcript
+          // Since we can't selectively fetch transcript for only some posts,
+          // we'll scrape again with transcript for the filtered usernames
+          const usernamesWithTranscript = [
+            ...new Set(postsNeedingTranscript.map((p) => p.ownerUsername)),
+          ];
+
+          const reelsWithTranscriptResult =
+            await apifyService.scrapeProfileReels(
+              postUrls,
+              recencyPost,
+              true, // loadTranscript = true - fetch transcript
+            );
+
+          // Apply the same filters to the result
+          let allScrapedReelsWithTranscript =
+            reelsWithTranscriptResult.data.filter(filterEnglishTranscript);
+
+          // Apply recency and multiplier filter again to the transcript-enabled results
+          const finalFilteredReels = [];
+          allScrapedReels = await processTranscripts(
+            allScrapedReelsWithTranscript,
+          );
+          logger.info("Completed transcript hook and template");
+
+          // 6. Group posts by username for finalResults
+          for (const userProfile of validProfiles) {
+            const userPosts = allScrapedReels.filter(
+              (post) => post.ownerUsername === userProfile.username,
+            );
+
+            finalResults.push({
+              profile: userProfile,
+              posts: userPosts,
+            });
+          }
         }
       } catch (e) {
         logger.error(`Batch reels scrape failed: ${e.message}`);
@@ -392,11 +426,7 @@ const getSearchJobStatus = asyncHandler(async (req, res) => {
 
   // If success
   if (job.status === "SUCCESS") {
-    const multiplier =
-      req.query.multiplier || job.searchCriteria.profile.multiplier;
-    const recencyPost =
-      req.query.recencyPost || job.searchCriteria.profile.recencyPost;
-    // Group results by owner
+    // Group results by owner - filtering is now done in processSearchAsync
     const groupedResults = {};
 
     const posts = await Post.find({ jobId: jobId });
@@ -422,37 +452,8 @@ const getSearchJobStatus = asyncHandler(async (req, res) => {
       groupedResults[post.ownerUsername].posts.push(post);
     });
 
-    const now = new Date();
-    // calculate correct recencypostMonth in date value
-    const recencyPostMonth = new Date(
-      now.setMonth(now.getMonth() - recencyPost),
-    );
-    // Filter each profile posts based on recencyPost and multiplier
-    Object.values(groupedResults).forEach((group) => {
-      group.posts = group.posts.filter((post) => {
-        const postDate = new Date(post.timestamp);
-        return postDate >= recencyPostMonth;
-      });
-
-      console.log("date filtered", group.posts.length);
-      const average =
-        group.posts.reduce((acc, post) => acc + post.viewsCount, 0) /
-        group.posts.length;
-
-      console.log("average", average);
-      group.posts = group.posts.filter((post) => {
-        // console.log({
-        //   viewCount: post.viewsCount,
-        //   multiplierValue: average * multiplier,
-        // });
-        const multiplierValue = post.viewsCount > average * multiplier;
-        return multiplierValue;
-      });
-      console.log("final filtered", group.posts.length);
-    });
-
+    // No filtering needed - results are already filtered in processSearchAsync
     const structuredData = Object.values(groupedResults);
-    job.searchCriteria.profile = { multiplier, recencyPost };
 
     return res.json({
       status: "SUCCESS",

@@ -17,7 +17,8 @@ const config = {
   },
 
   // Apify Configuration
-  apify: {
+  // just to block execution - rename back to 'apify' when done
+  apifay: {
     token: process.env.APIFY_TOKEN,
     scraperActorId:
       process.env.INSTAGRAM_SCRAPER_ACTOR_ID ||
